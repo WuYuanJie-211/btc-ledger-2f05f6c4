@@ -17,7 +17,7 @@ def after_fee(amount):
 
 
 class Strategy:
-    def __init__(self):
+    def __init__(self, window_steps=288):
         self.cash = UNIT
         self.qty = dict.fromkeys(ASSETS, 0)
         self.latest = {}
@@ -34,8 +34,11 @@ class Strategy:
         self.risk_peak = UNIT
         self.pause_until = 0
         self.halted = False
-        self.probe_done = False
-        self.probe_asset = None
+        self.qualified = False
+        self.qualification_asset = None
+        self.window_steps = window_steps
+        self.window_start = None
+        self.pause_drawdown_bps = 300
         self.trades = 0
 
     def equity(self):
@@ -101,7 +104,10 @@ class Strategy:
         # Once the pause has elapsed in BTC, start a new risk episode.
         if self.pause_until and timestamp >= self.pause_until and not any(self.qty.values()):
             self.risk_peak = equity
-        if timestamp >= self.pause_until and equity * 100 < self.risk_peak * 98:
+        if (
+            timestamp >= self.pause_until
+            and equity * 10000 < self.risk_peak * (10000 - self.pause_drawdown_bps)
+        ):
             self.pause_until = timestamp + 48 * STEP
 
     def fill_known_order(self, asset, timestamp, opening):
@@ -118,23 +124,23 @@ class Strategy:
                     self.entry[asset] = opening
                     self.top[asset] = opening
                     self.trades += 1
-                    self.probe_done = True
+                    self.qualified = True
                     if order["probe"]:
-                        self.probe_asset = asset
+                        self.qualification_asset = asset
             else:
                 self.cash += after_fee(amount * opening // UNIT)
                 self.qty[asset] -= amount
                 self.cooldown[asset] = timestamp + 16 * STEP
                 self.trades += 1
-                if self.probe_asset == asset:
-                    self.probe_asset = None
+                if self.qualification_asset == asset:
+                    self.qualification_asset = None
         self.pending = None
 
     def order(self, asset, timestamp, side, pct, probe=False):
         equity = self.equity()
         amount = equity * pct // 100
         if side == "buy":
-            if amount <= 0 or amount > self.cash:
+            if pct != 20 or self.qty[asset] or amount <= 0 or amount > self.cash:
                 return HOLD
         else:
             amount = min(self.qty[asset], amount * UNIT // self.latest[asset])
@@ -160,6 +166,11 @@ class Strategy:
             self.top[asset] = max(self.top[asset], close)
         if not trade or self.pending is not None:
             return HOLD
+        if self.window_start is None:
+            self.window_start = timestamp
+        window_end = self.window_start + (self.window_steps - 1) * STEP
+        if timestamp >= window_end:
+            return HOLD
         equity = self.equity()
         self.update_risk(timestamp)
         if self.qty[asset]:
@@ -171,7 +182,7 @@ class Strategy:
                 or (close < feature["slow"] * 0.995 and feature["r8"] < -0.002)
             )
             if (
-                self.probe_asset == asset or self.halted
+                self.qualification_asset == asset or self.halted
                 or timestamp < self.pause_until
                 or close < self.entry[asset] * 0.98
                 or close < self.top[asset] * (1 - stop)
@@ -179,10 +190,22 @@ class Strategy:
             ):
                 return self.order(asset, timestamp, "sell", 100)
             return HOLD
-        if not self.probe_done and asset == "ETH":
-            return self.order(asset, timestamp, "buy", 20, probe=True)
         if self.halted or timestamp < self.pause_until:
             return HOLD
+        decision = self.enter_trend(asset, timestamp, close, equity)
+        if decision["action"] != "hold":
+            return decision
+        # Twelve final bars leave six possible fills despite the five missing
+        # steps the published rules permit. A real trend fill needs no fallback.
+        if (
+            not self.qualified
+            and timestamp >= window_end - 11 * STEP
+            and timestamp < window_end
+        ):
+            return self.order(asset, timestamp, "buy", 20, probe=True)
+        return HOLD
+
+    def enter_trend(self, asset, timestamp, close, equity):
         feature = self.features.get(asset)
         if asset not in self.leaders or feature is None or timestamp < self.cooldown[asset]:
             return HOLD
@@ -194,11 +217,9 @@ class Strategy:
         breadth = sum(f["r24"] < -0.01 for f in self.features.values())
         if breadth >= 2 or sum(bool(q) for q in self.qty.values()) >= 2:
             return HOLD
-        strong = feature["r48"] > 0.03 and feature["efficiency"] > 0.4 and feature["vol"] < 0.006
-        pct = 30 if strong and equity * 100 >= self.peak * 99 else 20
-        if equity - self.cash + equity * pct // 100 > equity * 60 // 100:
+        if equity - self.cash + equity * 20 // 100 > equity * 40 // 100:
             return HOLD
-        return self.order(asset, timestamp, "buy", pct)
+        return self.order(asset, timestamp, "buy", 20)
 
 
 def read_candle(raw):

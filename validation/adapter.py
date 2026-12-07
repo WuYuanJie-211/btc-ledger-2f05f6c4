@@ -5,10 +5,13 @@ import runpy
 import sys
 
 module = runpy.run_path(sys.argv[1])
-strategy = module["Strategy"]()
 start = int(sys.argv[2])
 band = float(sys.argv[3])
-audit = len(sys.argv) > 4 and sys.argv[4] == "audit"
+window_steps = int(sys.argv[4])
+pause_band = float(sys.argv[5])
+audit = len(sys.argv) > 6 and sys.argv[6] == "audit"
+strategy = module["Strategy"](window_steps=window_steps)
+strategy.pause_drawdown_bps = round(300 * pause_band)
 if band != 1:
     original = strategy.confirmed
 
